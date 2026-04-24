@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from telegram import (
@@ -138,7 +139,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     db.upsert_user(chat_id)
     user = db.get_user(chat_id)
-    add_daily_job(chat_id, *map(int, user["send_time"].split(":")), send_words)
+    app = context.application
+    add_daily_job(chat_id, *map(int, user["send_time"].split(":")),
+                  lambda cid, _app=app: asyncio.create_task(send_words(cid, _app)))
     await update.message.reply_text(
         "🇩🇪 *Welcome to WorDe — Daily German Vocabulary!*\n\n"
         "I'll send you German words every day to help you learn German through English.\n\n"
@@ -199,7 +202,9 @@ async def cmd_settime(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     time_str = f"{h:02d}:{m:02d}"
     db.update_user(chat_id, send_time=time_str)
-    add_daily_job(chat_id, h, m, send_words)
+    app = context.application
+    add_daily_job(chat_id, h, m,
+                  lambda cid, _app=app: asyncio.create_task(send_words(cid, _app)))
     await update.message.reply_text(
         f"⏰ Words will arrive at *{time_str} UTC* every day.",
         parse_mode=ParseMode.MARKDOWN,
