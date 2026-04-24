@@ -35,7 +35,7 @@ def main():
     async def post_init(application):
         start_scheduler()
         schedule_all_users(
-            lambda chat_id: asyncio.ensure_future(send_words(chat_id, application))
+            lambda chat_id: asyncio.create_task(send_words(chat_id, application))
         )
         schedule_nightly_backup()
         log.info("All user schedules loaded")
