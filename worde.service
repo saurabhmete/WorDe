@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/worde
-ExecStart=/home/pi/worde/venv/bin/python main.py
+User=mete
+WorkingDirectory=/home/mete/worde
+ExecStart=/home/mete/worde/venv/bin/python main.py
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal
