@@ -213,3 +213,18 @@ def make_quiz_options(correct_word: dict, all_words: list[dict]) -> list[str]:
     options = [correct_word["english"]] + distractors[:3]
     random.shuffle(options)
     return options
+
+
+def make_quiz_options_reverse(correct_word: dict, all_words: list[dict]) -> list[str]:
+    """Return 4 German word options for English→German direction (1 correct + 3 distractors)."""
+    distractors = [
+        w["word"]
+        for w in all_words
+        if w["id"] != correct_word["id"] and w["pos"] == correct_word["pos"]
+    ]
+    if len(distractors) < 3:
+        distractors = [w["word"] for w in all_words if w["id"] != correct_word["id"]]
+    random.shuffle(distractors)
+    options = [correct_word["word"]] + distractors[:3]
+    random.shuffle(options)
+    return options

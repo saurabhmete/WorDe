@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 from datetime import date
 from telegram import (
@@ -27,6 +28,11 @@ LEVELS = ["A1", "A2", "B1", "B2"]
 
 # ─── quiz helpers ────────────────────────────────────────────────────────────
 
+def _progress_bar(current: int, total: int) -> str:
+    filled = round(current / total * 10) if total else 0
+    return "■" * filled + "□" * (10 - filled)
+
+
 async def send_quiz_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
     """Send the current quiz question for an active quiz session."""
     session = db.get_active_quiz(chat_id)
@@ -48,14 +54,36 @@ async def send_quiz_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         return
 
     all_words = vocab.get_all()
-    options = vocab.make_quiz_options(word, all_words)
+
+    # Randomly pick direction: 0 = German→English, 1 = English→German
+    direction = random.randint(0, 1)
+    if direction == 0:
+        options = vocab.make_quiz_options(word, all_words)
+        question = f"🇩🇪 What does *{word['word']}* mean in English?"
+    else:
+        options = vocab.make_quiz_options_reverse(word, all_words)
+        question = f"🇬🇧 Which German word means *{word['english']}*?"
+
+    # Store options + direction in bot_data for answer validation
+    context.application.bot_data[f"quiz_q_{chat_id}"] = {
+        "options": options,
+        "direction": direction,
+    }
+
+    bar = _progress_bar(idx, total)
     keyboard = [
-        [InlineKeyboardButton(opt, callback_data=f"answer:{word['id']}:{opt}") for opt in options[:2]],
-        [InlineKeyboardButton(opt, callback_data=f"answer:{word['id']}:{opt}") for opt in options[2:]],
+        [
+            InlineKeyboardButton(options[0], callback_data=f"answer:{word['id']}:0"),
+            InlineKeyboardButton(options[1], callback_data=f"answer:{word['id']}:1"),
+        ],
+        [
+            InlineKeyboardButton(options[2], callback_data=f"answer:{word['id']}:2"),
+            InlineKeyboardButton(options[3], callback_data=f"answer:{word['id']}:3"),
+        ],
     ]
     await context.bot.send_message(
         chat_id,
-        f"*Question {idx + 1} of {total}*\n\nWhat does *{word['word']}* mean in English?",
+        f"`{bar}` {idx + 1}/{total}\n\n{question}",
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
@@ -131,6 +159,7 @@ async def send_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
 
     # Single "start quiz" prompt after all cards
     word_ids = [w["id"] for w in words]
+    random.shuffle(word_ids)
     db.start_active_quiz(chat_id, word_ids)
     await context.bot.send_message(
         chat_id,
@@ -257,7 +286,6 @@ async def cmd_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not sent_ids:
         await update.message.reply_text("You haven't received any words yet! Use /send to get started.")
         return
-    import random
     sample = sent_ids[-20:] if len(sent_ids) > 20 else sent_ids
     random.shuffle(sample)
     quiz_ids = sample[:5]
@@ -372,14 +400,34 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("answer:"):
         parts = data.split(":", 2)
         word_id = int(parts[1])
-        chosen = parts[2]
+        opt_idx = int(parts[2])
         word = vocab.get_by_id(word_id)
         if not word:
             return
 
-        correct = chosen.strip().lower() == word["english"].strip().lower()
-        db.record_quiz_result(chat_id, word_id, correct)
-        db.advance_active_quiz(chat_id, correct)
+        q_data = context.application.bot_data.pop(f"quiz_q_{chat_id}", {})
+        options = q_data.get("options", [])
+        direction = q_data.get("direction", 0)
+
+        if not options or opt_idx >= len(options):
+            # bot restarted mid-quiz — skip this question
+            db.advance_active_quiz(chat_id, correct=False)
+            session = db.get_active_quiz(chat_id)
+            if session and session["current_idx"] < session["total"]:
+                await send_quiz_question(chat_id, context)
+            elif session:
+                await finish_quiz(chat_id, context, session)
+            return
+
+        chosen = options[opt_idx]
+        if direction == 0:
+            correct_answer = word["english"]
+        else:
+            correct_answer = word["word"]
+
+        is_correct = chosen.strip().lower() == correct_answer.strip().lower()
+        db.record_quiz_result(chat_id, word_id, is_correct)
+        db.advance_active_quiz(chat_id, is_correct)
 
         session = db.get_active_quiz(chat_id)
         if not session:
@@ -388,18 +436,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         answered = session["current_idx"]
         total = session["total"]
 
-        if correct:
+        if is_correct:
             result_text = (
                 f"✅ *Correct!* ({answered}/{total})\n\n"
-                f"*{word['word']}* = {word['english']}\n"
-                f"_{word['example_de']}_"
+                f"*{word['word']}* = {word['english']}\n\n"
+                f"💬 _{word['example_de']}_\n"
+                f"_{word['example_en']}_"
             )
         else:
             result_text = (
                 f"❌ *Not quite!* ({answered}/{total})\n\n"
                 f"You chose: _{chosen}_\n"
-                f"Correct: *{word['english']}*\n"
-                f"_{word['example_de']}_"
+                f"Correct: *{correct_answer}*\n\n"
+                f"*{word['word']}* = {word['english']}\n"
+                f"💬 _{word['example_de']}_\n"
+                f"_{word['example_en']}_"
             )
 
         await query.edit_message_text(result_text, parse_mode=ParseMode.MARKDOWN)
