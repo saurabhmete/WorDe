@@ -144,15 +144,18 @@ def get_english_definition(english_word: str) -> str:
     return ""
 
 
-def format_word_card(word: dict) -> str:
+def format_word_card(word: dict, index: int = 1, total: int = 1) -> str:
     """
-    Build the full Telegram message for a single vocabulary word.
+    Build the Telegram card for a single vocabulary word.
     Learning German through English — everything explained in English.
     """
     lines: list[str] = []
 
     # Header
-    lines.append(f"📖 *Word of the Day*")
+    if total > 1:
+        lines.append(f"📖 *Word {index}/{total}*")
+    else:
+        lines.append(f"📖 *Word of the Day*")
     lines.append("")
 
     # German word

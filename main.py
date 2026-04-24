@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import os
 from pathlib import Path
@@ -34,9 +33,11 @@ def main():
     # Re-schedule all existing users' daily jobs
     async def post_init(application):
         start_scheduler()
-        schedule_all_users(
-            lambda chat_id: asyncio.create_task(send_words(chat_id, application))
-        )
+
+        async def _job(chat_id, _app=application):
+            await send_words(chat_id, _app)
+
+        schedule_all_users(_job)
         schedule_nightly_backup()
         log.info("All user schedules loaded")
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import date
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -106,10 +107,27 @@ async def send_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
 
     db.mark_words_sent(chat_id, [w["id"] for w in words])
 
-    # Send word cards — no quiz buttons, just learning material
-    for w in words:
-        card = vocab.format_word_card(w)
-        await context.bot.send_message(chat_id, card, parse_mode=ParseMode.MARKDOWN)
+    # Build all cards and send as a single message (chunk if near Telegram's 4096-char limit)
+    today = date.today().strftime("%A, %d %B %Y")
+    header = f"🗓 *{today}*\n\n"
+    SEPARATOR = "\n\n━━━━━━━━━━\n\n"
+    SEP_LEN = len(SEPARATOR)
+    LIMIT = 4000
+    cards = [vocab.format_word_card(w, i + 1, len(words)) for i, w in enumerate(words)]
+    chunk: list[str] = []
+    chunk_len = 0
+    first_chunk = True
+    for card in cards:
+        if chunk and chunk_len + SEP_LEN + len(card) > LIMIT:
+            prefix = header if first_chunk else ""
+            await context.bot.send_message(chat_id, prefix + SEPARATOR.join(chunk), parse_mode=ParseMode.MARKDOWN)
+            first_chunk = False
+            chunk, chunk_len = [], 0
+        chunk.append(card)
+        chunk_len += (SEP_LEN if chunk_len else 0) + len(card)
+    if chunk:
+        prefix = header if first_chunk else ""
+        await context.bot.send_message(chat_id, prefix + SEPARATOR.join(chunk), parse_mode=ParseMode.MARKDOWN)
 
     # Single "start quiz" prompt after all cards
     word_ids = [w["id"] for w in words]
@@ -203,8 +221,11 @@ async def cmd_settime(update: Update, context: ContextTypes.DEFAULT_TYPE):
     time_str = f"{h:02d}:{m:02d}"
     db.update_user(chat_id, send_time=time_str)
     app = context.application
-    add_daily_job(chat_id, h, m,
-                  lambda cid, _app=app: asyncio.create_task(send_words(cid, _app)))
+
+    async def _send(cid, _app=app):
+        await send_words(cid, _app)
+
+    add_daily_job(chat_id, h, m, _send)
     await update.message.reply_text(
         f"⏰ Words will arrive at *{time_str} UTC* every day.",
         parse_mode=ParseMode.MARKDOWN,
