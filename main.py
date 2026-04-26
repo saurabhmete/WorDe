@@ -22,7 +22,7 @@ def main():
     (Path(__file__).parent / "data").mkdir(exist_ok=True)
 
     from src.database import init_db
-    from src.bot import build_app, send_words
+    from src.bot import build_app, deliver_words
     from src.scheduler import start_scheduler, schedule_all_users, schedule_nightly_backup
 
     init_db()
@@ -35,7 +35,7 @@ def main():
         start_scheduler()
 
         async def _job(chat_id, _app=application):
-            await send_words(chat_id, _app)
+            await deliver_words(chat_id, _app)
 
         schedule_all_users(_job)
         schedule_nightly_backup()

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import random
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -17,6 +17,9 @@ from telegram.ext import (
     ContextTypes,
 )
 from telegram.constants import ParseMode
+from telegram.error import TimedOut, NetworkError
+from telegram.request import HTTPXRequest
+import zoneinfo
 
 from src import database as db
 from src import vocabulary as vocab
@@ -133,8 +136,6 @@ async def send_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    db.mark_words_sent(chat_id, [w["id"] for w in words])
-
     # Build all cards and send as a single message (chunk if near Telegram's 4096-char limit)
     today = date.today().strftime("%A, %d %B %Y")
     header = f"🗓 *{today}*\n\n"
@@ -156,6 +157,9 @@ async def send_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
     if chunk:
         prefix = header if first_chunk else ""
         await context.bot.send_message(chat_id, prefix + SEPARATOR.join(chunk), parse_mode=ParseMode.MARKDOWN)
+
+    # Mark as sent only after successful delivery so a retry can re-pick words if needed
+    db.mark_words_sent(chat_id, [w["id"] for w in words])
 
     # Single "start quiz" prompt after all cards
     word_ids = [w["id"] for w in words]
@@ -180,15 +184,52 @@ async def send_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+# ─── retry wrapper for scheduled delivery ────────────────────────────────────
+
+def _user_tz(chat_id: int) -> zoneinfo.ZoneInfo:
+    user = db.get_user(chat_id)
+    tz_name = (user or {}).get("timezone") or "UTC"
+    try:
+        return zoneinfo.ZoneInfo(tz_name)
+    except Exception:
+        return zoneinfo.ZoneInfo("UTC")
+
+
+async def deliver_words(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    """Scheduled delivery with retry-until-midnight (local time). Network errors
+    are retried with exponential backoff (30s → 5 min cap)."""
+    tz = _user_tz(chat_id)
+    scheduled_at = datetime.now(tz)
+    backoff = 30
+
+    while True:
+        try:
+            await send_words(chat_id, context)
+            return
+        except (TimedOut, NetworkError) as exc:
+            now = datetime.now(tz)
+            if now.date() > scheduled_at.date():
+                log.warning("Dropping delivery for %s — past midnight local time (%s)", chat_id, exc)
+                return
+            log.warning("Delivery failed for %s (%s), retrying in %ds", chat_id, exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+
+
 # ─── command handlers ────────────────────────────────────────────────────────
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     db.upsert_user(chat_id)
     user = db.get_user(chat_id)
+    tz_str = user.get("timezone") or "UTC"
+    h, m = map(int, user["send_time"].split(":"))
     app = context.application
-    add_daily_job(chat_id, *map(int, user["send_time"].split(":")),
-                  lambda cid, _app=app: asyncio.create_task(send_words(cid, _app)))
+
+    async def _send(cid, _app=app):
+        await deliver_words(cid, _app)
+
+    add_daily_job(chat_id, h, m, _send, tz=tz_str)
     await update.message.reply_text(
         "🇩🇪 *Welcome to WorDe — Daily German Vocabulary!*\n\n"
         "I'll send you German words every day to help you learn German through English.\n\n"
@@ -199,13 +240,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "4️⃣ Use /review to practise words you've struggled with\n\n"
         "*Commands:*\n"
         "• /words `5` — words per day (1–20)\n"
-        "• /settime `08:00` — delivery time (UTC)\n"
+        "• /settime `08:00` — delivery time (local time)\n"
+        "• /settimezone `Europe/Berlin` — set your timezone\n"
         "• /level — set your CEFR level\n"
         "• /quiz — quiz on recent words\n"
         "• /review — practise your weakest words\n"
         "• /progress — your learning stats\n"
         "• /send — get today's words right now\n\n"
-        f"Level: *{user['level']}* | Words/day: *{user['words_per_day']}* | Time: *{user['send_time']} UTC*\n\n"
+        f"Level: *{user['level']}* | Words/day: *{user['words_per_day']}* | Time: *{user['send_time']}* ({tz_str})\n\n"
         "Let's start! 🚀",
         parse_mode=ParseMode.MARKDOWN,
     )
@@ -236,10 +278,11 @@ async def cmd_words(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_settime(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     db.upsert_user(chat_id)
+    user = db.get_user(chat_id)
+    tz_str = user.get("timezone") or "UTC"
     if not context.args or not re.match(r"^\d{1,2}:\d{2}$", context.args[0]):
-        user = db.get_user(chat_id)
         await update.message.reply_text(
-            f"Current delivery time: *{user['send_time']} UTC*\nUsage: `/settime 08:00`",
+            f"Current delivery time: *{user['send_time']}* ({tz_str})\nUsage: `/settime 08:00`",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
@@ -252,11 +295,59 @@ async def cmd_settime(update: Update, context: ContextTypes.DEFAULT_TYPE):
     app = context.application
 
     async def _send(cid, _app=app):
-        await send_words(cid, _app)
+        await deliver_words(cid, _app)
 
-    add_daily_job(chat_id, h, m, _send)
+    add_daily_job(chat_id, h, m, _send, tz=tz_str)
     await update.message.reply_text(
-        f"⏰ Words will arrive at *{time_str} UTC* every day.",
+        f"⏰ Words will arrive at *{time_str}* ({tz_str}) every day.",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+async def cmd_settimezone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    db.upsert_user(chat_id)
+    if not context.args:
+        user = db.get_user(chat_id)
+        await update.message.reply_text(
+            f"Current timezone: *{user['timezone']}*\n\n"
+            "Usage: `/settimezone Europe/Berlin`\n\n"
+            "Common timezones:\n"
+            "• `Europe/Berlin` — Germany (CET/CEST)\n"
+            "• `Europe/London` — UK (GMT/BST)\n"
+            "• `Europe/Istanbul` — Turkey (TRT)\n"
+            "• `Asia/Kolkata` — India (IST)\n"
+            "• `Asia/Tokyo` — Japan (JST)\n"
+            "• `America/New_York` — US East (ET)\n"
+            "• `America/Los_Angeles` — US West (PT)\n"
+            "• `UTC` — Universal Time",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    tz_str = context.args[0]
+    try:
+        zoneinfo.ZoneInfo(tz_str)
+    except Exception:
+        await update.message.reply_text(
+            f"❌ Unknown timezone: `{tz_str}`\n"
+            "Use IANA names like `Europe/Berlin`, `Asia/Kolkata`, `America/New_York`.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    db.update_user(chat_id, timezone=tz_str)
+    user = db.get_user(chat_id)
+    h, m = map(int, user["send_time"].split(":"))
+    app = context.application
+
+    async def _send(cid, _app=app):
+        await deliver_words(cid, _app)
+
+    add_daily_job(chat_id, h, m, _send, tz=tz_str)
+    await update.message.reply_text(
+        f"🌍 Timezone set to *{tz_str}*!\n"
+        f"Words will arrive at *{user['send_time']}* local time every day.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -354,7 +445,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "*/start* — welcome & setup\n"
         "*/send* — get today's words now\n"
         "*/words N* — set words per day (1–20)\n"
-        "*/settime HH:MM* — set delivery time (UTC)\n"
+        "*/settime HH:MM* — set delivery time (local time)\n"
+        "*/settimezone Zone* — set your timezone (e.g. `Europe/Berlin`)\n"
         "*/level* — change CEFR level\n"
         "*/quiz* — quick quiz on recent words\n"
         "*/review* — practise your weakest words\n"
@@ -465,11 +557,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─── app factory ─────────────────────────────────────────────────────────────
 
 def build_app(token: str) -> Application:
-    app = Application.builder().token(token).build()
+    request = HTTPXRequest(connect_timeout=20.0, read_timeout=30.0, write_timeout=30.0)
+    app = Application.builder().token(token).request(request).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("send", cmd_send))
     app.add_handler(CommandHandler("words", cmd_words))
     app.add_handler(CommandHandler("settime", cmd_settime))
+    app.add_handler(CommandHandler("settimezone", cmd_settimezone))
     app.add_handler(CommandHandler("level", cmd_level))
     app.add_handler(CommandHandler("quiz", cmd_quiz))
     app.add_handler(CommandHandler("review", cmd_review))

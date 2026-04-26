@@ -28,7 +28,7 @@ def stop_scheduler():
         s.shutdown(wait=False)
 
 
-def add_daily_job(chat_id: int, hour: int, minute: int, callback):
+def add_daily_job(chat_id: int, hour: int, minute: int, callback, tz: str = "UTC"):
     """Add or replace the daily word-delivery job for a user."""
     s = get_scheduler()
     job_id = f"daily_{chat_id}"
@@ -36,13 +36,13 @@ def add_daily_job(chat_id: int, hour: int, minute: int, callback):
         s.remove_job(job_id)
     s.add_job(
         callback,
-        trigger=CronTrigger(hour=hour, minute=minute, timezone="UTC"),
+        trigger=CronTrigger(hour=hour, minute=minute, timezone=tz),
         id=job_id,
         args=[chat_id],
         replace_existing=True,
-        misfire_grace_time=300,
+        misfire_grace_time=None,
     )
-    log.info("Scheduled daily job for %s at %02d:%02d UTC", chat_id, hour, minute)
+    log.info("Scheduled daily job for %s at %02d:%02d %s", chat_id, hour, minute, tz)
 
 
 def remove_daily_job(chat_id: int):
@@ -56,11 +56,12 @@ def schedule_all_users(callback):
     """Re-register delivery jobs for all users on startup."""
     from src.database import get_conn
     with get_conn() as conn:
-        rows = conn.execute("SELECT chat_id, send_time FROM users").fetchall()
+        rows = conn.execute("SELECT chat_id, send_time, timezone FROM users").fetchall()
     for row in rows:
         try:
             h, m = map(int, row["send_time"].split(":"))
-            add_daily_job(row["chat_id"], h, m, callback)
+            tz = row["timezone"] or "UTC"
+            add_daily_job(row["chat_id"], h, m, callback, tz=tz)
         except Exception as exc:
             log.warning("Could not schedule user %s: %s", row["chat_id"], exc)
 
